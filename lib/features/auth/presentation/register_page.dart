@@ -3,10 +3,11 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
-import '../../../core/constants.dart';
+import '../../../core/errors/user_message.dart';
 import '../../../core/logger.dart';
-import '../../../core/responsive/responsive.dart';
 import '../../../core/router/app_router.dart';
+import '../../../core/theme/app_theme.dart';
+import 'login_page.dart' show AuthErrorBox, AuthLayout, AuthSubmitButton;
 
 class RegisterPage extends ConsumerStatefulWidget {
   const RegisterPage({super.key});
@@ -33,6 +34,7 @@ class _RegisterPageState extends ConsumerState<RegisterPage> {
   }
 
   Future<void> _register() async {
+    if (_loading) return;
     final email = _emailController.text.trim();
     final password = _passwordController.text;
     final confirm = _confirmPasswordController.text;
@@ -63,7 +65,7 @@ class _RegisterPageState extends ConsumerState<RegisterPage> {
       setState(() => _loading = false);
       context.go(AppRouter.tenantSelect);
     } on FirebaseAuthException catch (e) {
-      String message = 'Kayıt başarısız';
+      final String message;
       switch (e.code) {
         case 'email-already-in-use':
           message = 'Bu e-posta adresi zaten kullanılıyor';
@@ -74,17 +76,27 @@ class _RegisterPageState extends ConsumerState<RegisterPage> {
         case 'weak-password':
           message = 'Şifre yeterince güçlü değil';
           break;
+        case 'network-request-failed':
+          message = 'İnternet bağlantınızı kontrol edin';
+          break;
         default:
-          message = e.message ?? message;
+          message = userMessage(e);
       }
+      if (!mounted) return;
       setState(() {
         _error = message;
         _loading = false;
       });
     } catch (e, st) {
-      AppLogger.error('Registration failed', error: e, stackTrace: st, tag: 'Auth');
+      AppLogger.error(
+        'Registration failed',
+        error: e,
+        stackTrace: st,
+        tag: 'Auth',
+      );
+      if (!mounted) return;
       setState(() {
-        _error = 'Beklenmeyen bir hata oluştu. Lütfen tekrar deneyin.';
+        _error = userMessage(e);
         _loading = false;
       });
     }
@@ -92,108 +104,96 @@ class _RegisterPageState extends ConsumerState<RegisterPage> {
 
   @override
   Widget build(BuildContext context) {
-    final screenClass = screenClassOf(context);
-    final formMaxWidth = screenClass.isPhone ? 420.0 : 520.0;
+    final theme = Theme.of(context);
 
-    return Scaffold(
-      body: SafeArea(
-        child: Center(
-          child: SingleChildScrollView(
-            child: ConstrainedBox(
-              constraints: BoxConstraints(maxWidth: formMaxWidth),
-              child: Padding(
-                padding: const EdgeInsets.all(AppConstants.screenPadding),
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Text(
-                      'Kayıt Ol',
-                      style: Theme.of(context).textTheme.headlineMedium,
-                    ),
-                    const SizedBox(height: 48),
-                    TextField(
-                      controller: _emailController,
-                      decoration: const InputDecoration(
-                        labelText: 'E-posta',
-                        border: OutlineInputBorder(),
-                      ),
-                      keyboardType: TextInputType.emailAddress,
-                      textInputAction: TextInputAction.next,
-                    ),
-                    const SizedBox(height: 16),
-                    TextField(
-                      controller: _passwordController,
-                      decoration: InputDecoration(
-                        labelText: 'Şifre',
-                        border: const OutlineInputBorder(),
-                        suffixIcon: IconButton(
-                          icon: Icon(
-                            _obscurePassword
-                                ? Icons.visibility_off
-                                : Icons.visibility,
-                          ),
-                          onPressed: () => setState(
-                              () => _obscurePassword = !_obscurePassword),
-                        ),
-                      ),
-                      obscureText: _obscurePassword,
-                      textInputAction: TextInputAction.next,
-                    ),
-                    const SizedBox(height: 16),
-                    TextField(
-                      controller: _confirmPasswordController,
-                      decoration: InputDecoration(
-                        labelText: 'Şifre (tekrar)',
-                        border: const OutlineInputBorder(),
-                        suffixIcon: IconButton(
-                          icon: Icon(
-                            _obscureConfirm
-                                ? Icons.visibility_off
-                                : Icons.visibility,
-                          ),
-                          onPressed: () =>
-                              setState(() => _obscureConfirm = !_obscureConfirm),
-                        ),
-                      ),
-                      obscureText: _obscureConfirm,
-                      textInputAction: TextInputAction.done,
-                      onSubmitted: (_) => _register(),
-                    ),
-                    if (_error != null) ...[
-                      const SizedBox(height: 16),
-                      Text(
-                        _error!,
-                        style: TextStyle(
-                            color: Theme.of(context).colorScheme.error),
-                      ),
-                    ],
-                    const SizedBox(height: 24),
-                    SizedBox(
-                      width: double.infinity,
-                      height: AppConstants.minTouchTarget + 8,
-                      child: ElevatedButton(
-                        onPressed: _loading ? null : _register,
-                        child: _loading
-                            ? const SizedBox(
-                                height: 24,
-                                width: 24,
-                                child: CircularProgressIndicator(strokeWidth: 2),
-                              )
-                            : const Text('Kayıt Ol'),
-                      ),
-                    ),
-                    const SizedBox(height: 16),
-                    TextButton(
-                      onPressed: _loading
-                          ? null
-                          : () => context.go(AppRouter.login),
-                      child: const Text('Zaten hesabınız var mı? Giriş yapın'),
-                    ),
-                  ],
-                ),
+    return AuthLayout(
+      child: AutofillGroup(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text('Hesap Oluştur', style: theme.textTheme.headlineMedium),
+            const SizedBox(height: 6),
+            Text(
+              'Yeni bir Adisyon hesabı oluşturmak için bilgileri girin.',
+              style: theme.textTheme.bodyMedium?.copyWith(
+                color: AppColors.textSecondary,
               ),
             ),
-          ),
+            const SizedBox(height: 28),
+            TextField(
+              controller: _emailController,
+              decoration: const InputDecoration(
+                labelText: 'E-posta',
+                prefixIcon: Icon(Icons.alternate_email),
+              ),
+              keyboardType: TextInputType.emailAddress,
+              textInputAction: TextInputAction.next,
+              autofillHints: const [AutofillHints.email],
+              enabled: !_loading,
+            ),
+            const SizedBox(height: 14),
+            TextField(
+              controller: _passwordController,
+              decoration: InputDecoration(
+                labelText: 'Şifre',
+                helperText: 'En az 6 karakter',
+                prefixIcon: const Icon(Icons.lock_outline),
+                suffixIcon: IconButton(
+                  tooltip:
+                      _obscurePassword ? 'Şifreyi göster' : 'Şifreyi gizle',
+                  icon: Icon(
+                    _obscurePassword ? Icons.visibility_off : Icons.visibility,
+                  ),
+                  onPressed:
+                      () =>
+                          setState(() => _obscurePassword = !_obscurePassword),
+                ),
+              ),
+              obscureText: _obscurePassword,
+              textInputAction: TextInputAction.next,
+              autofillHints: const [AutofillHints.newPassword],
+              enabled: !_loading,
+            ),
+            const SizedBox(height: 14),
+            TextField(
+              controller: _confirmPasswordController,
+              decoration: InputDecoration(
+                labelText: 'Şifre (tekrar)',
+                prefixIcon: const Icon(Icons.lock_outline),
+                suffixIcon: IconButton(
+                  tooltip: _obscureConfirm ? 'Şifreyi göster' : 'Şifreyi gizle',
+                  icon: Icon(
+                    _obscureConfirm ? Icons.visibility_off : Icons.visibility,
+                  ),
+                  onPressed:
+                      () => setState(() => _obscureConfirm = !_obscureConfirm),
+                ),
+              ),
+              obscureText: _obscureConfirm,
+              textInputAction: TextInputAction.done,
+              autofillHints: const [AutofillHints.newPassword],
+              enabled: !_loading,
+              onSubmitted: (_) => _register(),
+            ),
+            if (_error != null) ...[
+              const SizedBox(height: 16),
+              AuthErrorBox(message: _error!),
+            ],
+            const SizedBox(height: 24),
+            AuthSubmitButton(
+              loading: _loading,
+              onPressed: _register,
+              icon: Icons.person_add_alt_1,
+              label: 'Kayıt Ol',
+              loadingLabel: 'Kayıt oluşturuluyor…',
+            ),
+            const SizedBox(height: 12),
+            TextButton(
+              onPressed: _loading ? null : () => context.go(AppRouter.login),
+              child: const Text('Zaten hesabınız var mı? Giriş yapın'),
+            ),
+          ],
         ),
       ),
     );

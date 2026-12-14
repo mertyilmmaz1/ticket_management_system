@@ -2,4 +2,118 @@
   "firestore": {
     "rules": "firestore.rules"
   },
-  "flutter":{"platforms":{"android":{"default":{"projectId":"ticket-management1","appId":"1:239365874495:android:c305c3e9892cc09a9ae98a","fileOutput":"android/app/google-services.json"}},"ios":{"default":{"projectId":"ticket-management1","appId":"1:239365874495:ios:8c7c9f3ed06d8ab19ae98a","uploadDebugSymbols":false,"fileOutput":"ios/Runner/GoogleService-Info.plist"}},"dart":{"lib/firebase_options.dart":{"projectId":"ticket-management1","configurations":{"android":"1:239365874495:android:c305c3e9892cc09a9ae98a","ios":"1:239365874495:ios:8c7c9f3ed06d8ab19ae98a"}}}}}}
+  "hosting": {
+    "public": "build/web",
+    "ignore": [
+      "firebase.json",
+      "**/.*",
+      "**/node_modules/**"
+    ],
+    "redirects": [
+      {
+        "source": "/download/adisyon-v:version.apk",
+        "destination": "/download/adisyon.apk",
+        "type": 302
+      }
+    ],
+    "rewrites": [
+      {
+        "source": "**",
+        "destination": "/index.html"
+      }
+    ],
+    "headers": [
+      {
+        "source": "**",
+        "headers": [
+          {
+            "key": "Cache-Control",
+            "value": "no-cache"
+          }
+        ]
+      },
+      {
+        "source": "**/*.@(png|jpg|jpeg|gif|svg|ico|webp)",
+        "headers": [
+          {
+            "key": "Cache-Control",
+            "value": "public, max-age=86400"
+          }
+        ]
+      },
+      {
+        "source": "/index.html",
+        "headers": [
+          {
+            "key": "Cache-Control",
+            "value": "no-cache, no-store, must-revalidate"
+          }
+        ]
+      },
+      {
+        "source": "/flutter_bootstrap.js",
+        "headers": [
+          {
+            "key": "Cache-Control",
+            "value": "no-cache, no-store, must-revalidate"
+          }
+        ]
+      },
+      {
+        "source": "**/*.apk",
+        "headers": [
+          {
+            "key": "Cache-Control",
+            "value": "no-cache, no-store, must-revalidate"
+          },
+          {
+            "key": "Content-Type",
+            "value": "application/vnd.android.package-archive"
+          }
+        ]
+      }
+    ]
+  },
+  "flutter": {
+    "platforms": {
+      "android": {
+        "default": {
+          "projectId": "ticket-management1",
+          "appId": "1:239365874495:android:c305c3e9892cc09a9ae98a",
+          "fileOutput": "android/app/google-services.json"
+        }
+      },
+      "ios": {
+        "default": {
+          "projectId": "ticket-management1",
+          "appId": "1:239365874495:ios:8c7c9f3ed06d8ab19ae98a",
+          "uploadDebugSymbols": false,
+          "fileOutput": "ios/Runner/GoogleService-Info.plist"
+        }
+      },
+      "dart": {
+        "lib/firebase_options.dart": {
+          "projectId": "ticket-management1",
+          "configurations": {
+            "android": "1:239365874495:android:c305c3e9892cc09a9ae98a",
+            "ios": "1:239365874495:ios:8c7c9f3ed06d8ab19ae98a",
+            "web": "1:239365874495:web:7cbb65f04c70aa4d9ae98a"
+          }
+        }
+      }
+    }
+  },
+  "emulators": {
+    "auth": {
+      "port": 9099
+    },
+    "firestore": {
+      "port": 8080
+    },
+    "ui": {
+      "enabled": true,
+      "port": 4000
+    },
+    "singleProjectMode": true
+  }
+}

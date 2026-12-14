@@ -16,12 +16,12 @@ class ProductModel {
   });
 
   Map<String, dynamic> toMap() => {
-        'name': name,
-        'categoryId': categoryId,
-        'price': price,
-        'unit': unit,
-        'isDeleted': isDeleted,
-      };
+    'name': name,
+    'categoryId': categoryId,
+    'price': price,
+    'unit': unit,
+    'isDeleted': isDeleted,
+  };
 
   factory ProductModel.fromMap(Map<String, dynamic> map, [String? id]) =>
       ProductModel(

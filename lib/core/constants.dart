@@ -1,3 +1,18 @@
+/// İki sabit paket slot. tableId yerine sentinel ID kullanılır; isPackage
+/// hâlâ true. Bu sayede repository / sorgu mantığı değişmeden 2 farklı paket
+/// siparişi paralel açılabilir.
+class PackageSlots {
+  PackageSlots._();
+  static const String slot1Id = '__package_1__';
+  static const String slot2Id = '__package_2__';
+  static const List<({String id, String name})> all = [
+    (id: slot1Id, name: 'Paket 1'),
+    (id: slot2Id, name: 'Paket 2'),
+  ];
+
+  static bool isPackageId(String? id) => id == slot1Id || id == slot2Id;
+}
+
 /// Tablet breakpoint and layout constants.
 /// Min touch target ~48dp per plan.
 class AppConstants {

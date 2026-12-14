@@ -16,6 +16,9 @@ A production-style Flutter application for managing table orders (adisyon), paym
 
 - **Multi-tenant:** One app, multiple businesses; tenant-scoped data and auth.
 - **Tablet-optimized:** Touch targets and layout tuned for tablets (Android/iOS).
+- **Two surfaces:** the native tablet app takes orders (tables, checks, payments); the web build is the owner's admin panel (reports, products, read-only live tables) for phones and PCs.
+- **Consistent money:** all totals in kuruş (integers); revenue always equals cash + card in reports, with legacy payment records reconciled at report time.
+- **Safe on bad networks:** order writes are Firestore transactions with idempotent operation IDs, retried exactly-once.
 - **Feature-based architecture:** Clear separation of data, domain, and presentation; repository pattern over Firebase.
 - **Declarative routing:** `go_router` with typed routes and deep linking.
 - **Reactive state:** Riverpod for auth state, tenant selection, and repository injection.
@@ -40,8 +43,8 @@ A production-style Flutter application for managing table orders (adisyon), paym
 - **Tables:** List of tables + “Package” (takeaway); status (occupied/empty), open check total.
 - **Orders:** Category → product, quantity (1/2/3 or +/-); add items to existing table or package.
 - **Payments:** Close check with **Cash** or **Card**; stored for reporting.
-- **Settings:** Manage categories, products, and tables per tenant.
-- **Reports:** Daily revenue, Z-report (cash vs card), sold items detail.
+- **Admin panel (web):** Manage categories, products, and tables per tenant; live tables view.
+- **Reports (web):** Daily/weekly/monthly revenue, trend vs previous period, busy-hours heatmap, cash/card and table/takeaway split, top products, category breakdown, Z-report, reconciliation notes.
 
 ---
 
@@ -70,7 +73,7 @@ lib/
 
 ## Getting Started
 
-**Requirements:** Flutter SDK ^3.7.2, a Firebase project (Auth + Firestore).
+**Requirements:** Flutter 3.41+ (Dart 3.11+), a Firebase project (Auth + Firestore).
 
 1. **Clone and install**
    ```bash
@@ -86,6 +89,7 @@ lib/
      ```bash
      dart run flutterfire_cli:flutterfire configure
      ```
+     Include the **web** platform: the admin panel and the local emulator flow run on web.
    - Or manually: copy `lib/firebase_options.example.dart` to `lib/firebase_options.dart` and fill in your keys; add `google-services.json` and `GoogleService-Info.plist` for Android/iOS.
 
 3. **Firestore data model**
@@ -98,6 +102,16 @@ lib/
    flutter run
    ```
    Target a tablet or phone; the UI is optimized for tablet.
+
+**Local testing without touching live data (emulator):**
+```bash
+firebase emulators:start --only firestore,auth --project ticket-management1
+node scripts/emulator-seed.mjs
+flutter run -d web-server --web-port 5300 \
+  --dart-define=USE_EMULATOR=true --dart-define=TABLET_ON_WEB=true
+```
+
+**Tests:** `flutter test`
 
 **Optional — seed data:**  
 If you have a Firestore service account JSON, place it at `scripts/service-account.json` and run `cd scripts && npm install && npm run seed` to create sample tenants, tables, categories, and products.

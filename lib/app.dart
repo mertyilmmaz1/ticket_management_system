@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 
+import 'core/platform_mode.dart';
 import 'core/router/app_router.dart';
 import 'core/theme/app_theme.dart';
 
@@ -21,10 +22,40 @@ class _AppState extends State<App> {
       theme: AppTheme.light,
       routerConfig: _router,
       builder: (context, child) {
-        return _RootFocusGuard(
-          child: child ?? const SizedBox.shrink(),
+        // Android'de "Büyük yazı" açıkken sabit yükseklikli öğeler taşmasın:
+        // yazı ölçeğini makul bir üst sınırla kırp.
+        return MediaQuery.withClampedTextScaling(
+          maxScaleFactor: 1.2,
+          child: _RootFocusGuard(
+            child: Stack(
+              children: [
+                child ?? const SizedBox.shrink(),
+                if (PlatformMode.useEmulator) const _EmulatorBanner(),
+              ],
+            ),
+          ),
         );
       },
+    );
+  }
+}
+
+/// Emülatör (test) modunda ekranın köşesinde kalıcı "TEST" bandı.
+class _EmulatorBanner extends StatelessWidget {
+  const _EmulatorBanner();
+
+  @override
+  Widget build(BuildContext context) {
+    return const Positioned(
+      top: 0,
+      right: 0,
+      child: IgnorePointer(
+        child: Banner(
+          message: 'TEST',
+          location: BannerLocation.topEnd,
+          color: AppColors.brandOrange,
+        ),
+      ),
     );
   }
 }
@@ -44,7 +75,6 @@ class _RootFocusGuardState extends State<_RootFocusGuard>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _clearFocusNextFrame();
   }
 
   @override
@@ -53,29 +83,16 @@ class _RootFocusGuardState extends State<_RootFocusGuard>
     super.dispose();
   }
 
+  // didChangeMetrics override'ı KASTEN yok: klavye açılınca metrics değişiyor;
+  // burada unfocus çağırırsak klavye anında kapanır ve "titreşme" yaratır.
+  // Sadece uygulama arkaplana / kapanmaya geçtiğinde focus temizlenir.
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.inactive ||
-        state == AppLifecycleState.paused ||
+    if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.detached) {
-      _clearFocusNow();
+      FocusManager.instance.primaryFocus?.unfocus();
     }
-  }
-
-  @override
-  void didChangeMetrics() {
-    _clearFocusNextFrame();
-  }
-
-  void _clearFocusNow() {
-    FocusManager.instance.primaryFocus?.unfocus();
-  }
-
-  void _clearFocusNextFrame() {
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      _clearFocusNow();
-    });
   }
 
   @override

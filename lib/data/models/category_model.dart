@@ -9,10 +9,7 @@ class CategoryModel {
     this.sortOrder = 0,
   });
 
-  Map<String, dynamic> toMap() => {
-        'name': name,
-        'sortOrder': sortOrder,
-      };
+  Map<String, dynamic> toMap() => {'name': name, 'sortOrder': sortOrder};
 
   factory CategoryModel.fromMap(Map<String, dynamic> map, [String? id]) =>
       CategoryModel(

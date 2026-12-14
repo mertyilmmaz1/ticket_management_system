@@ -1,0 +1,20 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "adisyon-emulator-web",
+      "runtimeExecutable": "flutter",
+      "runtimeArgs": [
+        "run",
+        "-d",
+        "web-server",
+        "--web-port",
+        "5300",
+        "--no-pub",
+        "--dart-define=USE_EMULATOR=true",
+        "--dart-define=TABLET_ON_WEB=true"
+      ],
+      "port": 5300
+    }
+  ]
+}

@@ -1,12 +1,13 @@
 {
-    "name": "ticket_management_system",
-    "short_name": "ticket_management_system",
+    "name": "Adisyon",
+    "short_name": "Adisyon",
     "start_url": ".",
+    "lang": "tr",
     "display": "standalone",
-    "background_color": "#0175C2",
-    "theme_color": "#0175C2",
-    "description": "A new Flutter project.",
-    "orientation": "portrait-primary",
+    "background_color": "#141414",
+    "theme_color": "#141414",
+    "description": "Restoran sipariş ve masa yönetim sistemi",
+    "orientation": "any",
     "prefer_related_applications": false,
     "icons": [
         {

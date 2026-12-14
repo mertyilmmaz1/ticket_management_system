@@ -22,9 +22,15 @@ ios/Runner/GoogleService-Info.plist
 macos/Runner/GoogleService-Info.plist
 .firebaserc
 
-# Firebase / Flutter CLI logs
+# Gizli anahtarlar ve yerel araçlar (repo herkese açık)
+**/service-account*.json
+node_modules/
+.claude/settings.local.json
+
+# Firebase / Flutter CLI logs + hosting deploy önbelleği
 firepit-log.txt
 *.log
+.firebase/
 
 # IDE / Editor
 .idea/
@@ -76,3 +82,5 @@ app.*.symbols
 
 # Exceptions to above (allow example files)
 !.env.example
+# Elle yazılmış web başlatıcı (önbellek tazeleme, BUILD numarası) — derleme çıktısı değil
+!web/flutter_bootstrap.js

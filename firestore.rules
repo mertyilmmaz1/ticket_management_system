@@ -2,49 +2,101 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // Yardımcı fonksiyon: kullanıcı bu tenant'ın üyesi mi?
+    // Tenant üyeliği yardımcısı.
     function isTenantMember(tenantId) {
       return request.auth != null
         && request.auth.uid in get(/databases/$(database)/documents/tenants/$(tenantId)).data.memberUids;
     }
 
-    // Yardımcı fonksiyon: kullanıcı bu tenant'ın sahibi mi?
     function isTenantOwner(tenantId) {
       return request.auth != null
         && get(/databases/$(database)/documents/tenants/$(tenantId)).data.ownerUid == request.auth.uid;
     }
 
     match /tenants/{tenantId} {
-      // Okuma: sadece üyeler kendi tenant'larını görebilir
-      // Liste sorgusu memberUids array-contains ile filtrelenir
       allow read: if request.auth != null
         && request.auth.uid in resource.data.memberUids;
 
-      // Oluşturma: giriş yapmış kullanıcı, ownerUid ve memberUids zorunlu
       allow create: if request.auth != null
         && request.resource.data.ownerUid == request.auth.uid
         && request.auth.uid in request.resource.data.memberUids
         && request.resource.data.name is string
         && request.resource.data.name.size() > 0;
 
-      // Güncelleme: sadece sahip
       allow update: if isTenantOwner(tenantId);
-
-      // Silme: sadece sahip
       allow delete: if isTenantOwner(tenantId);
 
-      // Alt koleksiyonlar: sadece tenant üyeleri erişebilir
       match /tables/{tableId} {
-        allow read, write: if isTenantMember(tenantId);
+        allow read: if isTenantMember(tenantId);
+        allow create, update: if isTenantMember(tenantId)
+          && request.resource.data.name is string
+          && request.resource.data.name.size() > 0;
+        allow delete: if isTenantMember(tenantId);
       }
+
       match /categories/{categoryId} {
-        allow read, write: if isTenantMember(tenantId);
+        allow read: if isTenantMember(tenantId);
+        allow create, update: if isTenantMember(tenantId)
+          && request.resource.data.name is string
+          && request.resource.data.name.size() > 0;
+        allow delete: if isTenantMember(tenantId);
       }
+
       match /products/{productId} {
-        allow read, write: if isTenantMember(tenantId);
+        allow read: if isTenantMember(tenantId);
+        allow create, update: if isTenantMember(tenantId)
+          && request.resource.data.name is string
+          && request.resource.data.name.size() > 0
+          && request.resource.data.price is number
+          && request.resource.data.price >= 0;
+        allow delete: if isTenantMember(tenantId);
       }
+
       match /orders/{orderId} {
-        allow read, write: if isTenantMember(tenantId);
+        allow read: if isTenantMember(tenantId);
+
+        // Yeni adisyon: status=open ve createdAt zorunlu.
+        allow create: if isTenantMember(tenantId)
+          && request.resource.data.status == 'open'
+          && request.resource.data.createdAt is number;
+
+        // Güncelleme: yalnızca tenant üyesi. Status değişiyorsa sadece
+        // 'open' → 'closed' veya 'open' → 'cancelled' geçişlerine izin var;
+        // kapanmış sipariş tekrar açık yapılamaz.
+        allow update: if isTenantMember(tenantId)
+          && (
+            request.resource.data.status == resource.data.status
+            || (
+              resource.data.status == 'open'
+              && (request.resource.data.status == 'closed'
+                  || (request.resource.data.status == 'cancelled'
+                      && noPaymentsTaken()))
+            )
+          );
+
+        // Tahsilat alınmış adisyon iptal edilemez: iptal edilen adisyon
+        // raporlara girmediği için alınan para kayıtlardan kaybolurdu.
+        // (Eski sürüm tabletler güncellenene kadar da sunucu bunu engeller.)
+        function noPaymentsTaken() {
+          return resource.data.get('payments', []).size() == 0;
+        }
+
+        // ── 2. AŞAMA (şimdilik KAPALI) ─────────────────────────────────────
+        // Şubedeki TÜM tabletler build 19+ sürüme geçtikten SONRA açılır.
+        // Yeni sürüm her adisyon yazımında `rev` sayacını 1 artırır, eski
+        // sürüm artırmaz. Aşağıdaki koşul update kuralının sonuna eklenince
+        // güncellenmemiş bir tablet kalem / tahsilat / durum yazamaz (izin
+        // hatası alır), dolayısıyla hatalı kayıt da oluşamaz.
+        // DİKKAT: tabletler güncellenmeden açılırsa o tabletler sipariş alamaz.
+        //
+        //   && (!request.resource.data.diff(resource.data).affectedKeys()
+        //           .hasAny(['items', 'payments', 'status'])
+        //       || request.resource.data.get('rev', 0)
+        //           == resource.data.get('rev', 0) + 1)
+
+        // Silme: yalnızca işletme sahibi (test verisi temizleme / hatalı kayıt
+        // silme gibi durumlar için). Üyeler / kasiyerler silemez.
+        allow delete: if isTenantOwner(tenantId);
       }
     }
   }

@@ -1,12 +1,22 @@
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../providers/app_providers.dart';
 import '../router/app_router.dart';
+import '../shell/app_shell.dart';
+import '../theme/app_theme.dart';
 
-/// İlk açılış ekranı. Auth durumu kesinleşene kadar gösterilir,
-/// sonra giriş yapmışsa tenant-select, yapmamışsa login'e yönlendirir.
+/// İlk açılış: auth çözülünce yönlendirir.
+///  - Oturum yok → giriş.
+///  - Oturum var + cihazda kayıtlı işletme var + kullanıcı hâlâ üye →
+///    doğrudan ana sayfa (şube tekrar sorulmaz).
+///  - Aksi halde → işletme seçimi.
+///
+/// Görsel: marka siyahı zemin, turuncu marka işareti, turuncu ilerleme.
+/// web/index.html yükleme ekranıyla aynı görünür (geçişte sıçrama olmaz).
 class SplashPage extends ConsumerStatefulWidget {
   const SplashPage({super.key});
 
@@ -18,59 +28,98 @@ class _SplashPageState extends ConsumerState<SplashPage> {
   bool _didNavigate = false;
 
   @override
-  void dispose() {
-    _didNavigate = true;
-    super.dispose();
+  void initState() {
+    super.initState();
+    // FirebaseAuth.currentUser web/mobile'de IndexedDB/Keychain önbelleğinden
+    // çoğu zaman anında gelir; varsa stream'i beklemeden devam et.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (FirebaseAuth.instance.currentUser != null) _routeSignedIn();
+    });
   }
 
-  void _navigate(bool toLogin) {
-    if (_didNavigate) return;
+  void _goLogin() {
+    if (_didNavigate || !mounted) return;
     _didNavigate = true;
+    context.go(AppRouter.login);
+  }
+
+  Future<void> _routeSignedIn() async {
+    if (_didNavigate || !mounted) return;
+    _didNavigate = true;
+
+    final tenant = await TenantSelectionStore.restore(
+      ref.read(tenantRepositoryProvider),
+    );
     if (!mounted) return;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      if (toLogin) {
-        context.go(AppRouter.login);
-      } else {
-        context.go(AppRouter.tenantSelect);
-      }
-    });
+    if (tenant != null) {
+      ref.read(tenantIdProvider.notifier).state = tenant.id;
+      ref.read(tenantNameProvider.notifier).state = tenant.name;
+      context.go(AppRouter.home);
+    } else {
+      context.go(AppRouter.tenantSelect);
+    }
   }
 
   @override
   Widget build(BuildContext context) {
+    // Henüz yönlendirmediysek auth stream'ini dinle.
     final auth = ref.watch(currentUserProvider);
-    if (!auth.isLoading) {
-      _navigate(auth.valueOrNull == null);
+    if (!_didNavigate && !auth.isLoading) {
+      final signedIn = auth.valueOrNull != null;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (signedIn) {
+          _routeSignedIn();
+        } else {
+          _goLogin();
+        }
+      });
     }
 
-    final accent = Theme.of(context).colorScheme.primary;
-    return Scaffold(
-      backgroundColor: accent,
-      body: Center(
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      // Siyah zeminde durum çubuğu ikonları açık renk olsun. Sonraki
+      // sayfalar (AppBar / AppShell / AuthLayout) koyu ikonlara geri döner.
+      value: ShellOverlayStyles.onDark,
+      child: Scaffold(
+        backgroundColor: AppColors.ink,
+        body: Stack(
           children: [
-            Icon(
-              Icons.restaurant_menu,
-              size: 80,
-              color: Colors.white,
+            Center(
+              child: Semantics(
+                label: 'Adisyon yükleniyor',
+                child: const Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    BrandMark(
+                      size: 88,
+                      onDark: true,
+                      vertical: true,
+                      wordmarkSize: 32,
+                    ),
+                    SizedBox(height: 36),
+                    SizedBox(
+                      width: 34,
+                      height: 34,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 3,
+                        color: AppColors.brandOrange,
+                        backgroundColor: AppColors.inkRaised,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
             ),
-            const SizedBox(height: 24),
-            Text(
-              'Adisyon',
-              style: Theme.of(context).textTheme.headlineMedium?.copyWith(
-                    color: Colors.white,
-                    fontWeight: FontWeight.bold,
-                  ),
-            ),
-            const SizedBox(height: 32),
-            const SizedBox(
-              width: 32,
-              height: 32,
-              child: CircularProgressIndicator(
-                strokeWidth: 3,
-                valueColor: AlwaysStoppedAnimation<Color>(Colors.white),
+            // Küçük sürüm alt bilgisi (önbellekte eski build var mı?).
+            const Positioned(
+              left: 0,
+              right: 0,
+              bottom: 0,
+              child: SafeArea(
+                top: false,
+                child: Padding(
+                  padding: EdgeInsets.only(bottom: 16),
+                  child: AppVersionText(onDark: true),
+                ),
               ),
             ),
           ],

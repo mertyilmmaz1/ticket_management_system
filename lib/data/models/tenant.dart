@@ -12,10 +12,10 @@ class Tenant {
   });
 
   Map<String, dynamic> toMap() => {
-        'name': name,
-        'ownerUid': ownerUid,
-        'memberUids': memberUids,
-      };
+    'name': name,
+    'ownerUid': ownerUid,
+    'memberUids': memberUids,
+  };
 
   factory Tenant.fromMap(Map<String, dynamic> map, [String? id]) {
     final docId = id ?? map['id']?.toString();

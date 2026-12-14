@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
@@ -5,14 +6,35 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../../core/constants.dart';
+import '../../../core/errors/user_message.dart';
 import '../../../core/providers/app_providers.dart';
 import '../../../core/responsive/responsive.dart';
 import '../../../core/router/app_router.dart';
-import '../../../data/models/order_model.dart';
+import '../../../core/shell/app_shell.dart';
+import '../../../core/theme/app_theme.dart';
+import '../../../data/models/category_model.dart';
+import '../../../data/models/product_model.dart';
+import '../../../data/models/sales_report.dart';
+import '../../../data/models/table_model.dart';
+import 'widgets/distribution_card.dart';
+import 'widgets/heatmap_card.dart';
+import 'widgets/hero_section.dart';
+import 'widgets/live_now_card.dart';
+import 'widgets/period_toolbar.dart';
+import 'widgets/ranking_cards.dart';
+import 'widgets/reconciliation_card.dart';
+import 'widgets/report_card.dart';
+import 'widgets/report_formatting.dart';
+import 'widgets/report_period.dart';
+import 'widgets/tr_date_picker.dart';
+import 'widgets/trend_card.dart';
+import 'widgets/z_report_dialog.dart';
 
-enum _ReportPeriod { daily, weekly, monthly }
-enum _PhoneChartMode { revenue, payment }
-
+/// Raporlar (web yönetim paneli; çoğunlukla telefondan okunur).
+///
+/// TÜM rakamlar SalesReport'tan gelir (ciro = nakit + kart = masa + paket =
+/// Σ ürün = grafikler = Z raporu). Arayüz OrderModel üzerinden toplam
+/// hesaplamaz; tek istisna "Şu an" kartındaki açık adisyon özetidir.
 class ReportsPage extends ConsumerStatefulWidget {
   const ReportsPage({super.key});
 
@@ -20,622 +42,754 @@ class ReportsPage extends ConsumerStatefulWidget {
   ConsumerState<ReportsPage> createState() => _ReportsPageState();
 }
 
+/// Bir aralık ve o aralığın raporu (veri hangi aralığa aitse onunla tutulur:
+/// money-11 — dönem değişince eski veri yeni başlık altında basılmasın).
+class _Snapshot {
+  const _Snapshot(this.range, this.report);
+  final ReportRange range;
+  final SalesReport report;
+}
+
 class _ReportsPageState extends ConsumerState<ReportsPage> {
-  _ReportPeriod _period = _ReportPeriod.daily;
-  DateTime _anchorDate = DateTime.now();
-  List<OrderModel> _orders = [];
-  bool _loading = true;
-  String? _error;
-  _PhoneChartMode _phoneChartMode = _PhoneChartMode.revenue;
+  ReportPeriod _period = ReportPeriod.daily;
+  DateTime _anchor = DateTime.now();
+
+  _Snapshot? _current;
+  _Snapshot? _previous;
+  Object? _error;
+  bool _previousFailed = false;
+
+  StreamSubscription<SalesReport>? _currentSub;
+  StreamSubscription<SalesReport>? _previousSub;
+  String? _subscribedTenant;
+  ReportRange? _subscribedRange;
+  int _generation = 0;
+
+  /// Son görülen raporlar: önceki/sonraki gezinmede anında gösterim.
+  final Map<ReportRange, SalesReport> _cache = {};
+
+  Timer? _clock;
+  final GlobalKey _issuesKey = GlobalKey();
+
+  // Hafızaya alınmış türetilmiş veriler (her build'de yeniden hesaplanmasın).
+  SalesReport? _cmpSource;
+  DateTime? _cmpCutoff;
+  SalesReport? _cmpResult;
+
+  List<ProductModel>? _mapProducts;
+  List<CategoryModel>? _mapCategories;
+  Map<String, String>? _productCategory;
+
+  List<TableModel>? _mapTables;
+  Map<String, String>? _tableNames;
+
+  SalesReport? _catSource;
+  Map<String, String>? _catMap;
+  List<ProductSale>? _catResult;
+
+  ReportRange get _range => ReportRange.of(_period, _anchor);
 
   @override
   void initState() {
     super.initState();
-    _load();
+    ref.listenManual<String?>(tenantIdProvider, (prev, next) {
+      if (prev != next) _subscribe();
+    });
+    _subscribe(initial: true);
+    // "Bugün", "dünün aynı saatine göre" gibi zamana bağlı metinler için.
+    _clock = Timer.periodic(const Duration(minutes: 1), (_) {
+      if (mounted) setState(() {});
+    });
   }
 
-  DateTime get _rangeStart {
-    switch (_period) {
-      case _ReportPeriod.daily:
-        return DateTime(_anchorDate.year, _anchorDate.month, _anchorDate.day);
-      case _ReportPeriod.weekly:
-        final dayStart = DateTime(_anchorDate.year, _anchorDate.month, _anchorDate.day);
-        return dayStart.subtract(Duration(days: dayStart.weekday - 1));
-      case _ReportPeriod.monthly:
-        return DateTime(_anchorDate.year, _anchorDate.month, 1);
+  @override
+  void dispose() {
+    _clock?.cancel();
+    _cancelSubscriptions();
+    super.dispose();
+  }
+
+  void _cancelSubscriptions() {
+    _currentSub?.cancel();
+    _previousSub?.cancel();
+    _currentSub = null;
+    _previousSub = null;
+  }
+
+  void _remember(ReportRange range, SalesReport report) {
+    _cache.remove(range);
+    _cache[range] = report;
+    while (_cache.length > 8) {
+      _cache.remove(_cache.keys.first);
     }
   }
 
-  DateTime get _rangeEnd {
-    switch (_period) {
-      case _ReportPeriod.daily:
-        return _rangeStart.add(const Duration(days: 1));
-      case _ReportPeriod.weekly:
-        return _rangeStart.add(const Duration(days: 7));
-      case _ReportPeriod.monthly:
-        return DateTime(_rangeStart.year, _rangeStart.month + 1, 1);
-    }
-  }
-
-  Future<void> _load() async {
+  /// Seçili aralık + bir önceki eşdeğer aralık için canlı rapora abone olur.
+  /// Yeni aralık yüklenirken eski veri soluk gösterilir (tam ekran spinner yok).
+  void _subscribe({bool initial = false, bool force = false}) {
     final tenantId = ref.read(tenantIdProvider);
     if (tenantId == null) {
-      if (mounted) context.go(AppRouter.tenantSelect);
+      _cancelSubscriptions();
+      _subscribedTenant = null;
+      _subscribedRange = null;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && ref.read(tenantIdProvider) == null) {
+          context.go(AppRouter.tenantSelect);
+        }
+      });
       return;
     }
 
-    setState(() {
-      _loading = true;
-      _error = null;
-    });
-
-    try {
-      final orders = await ref.read(orderRepositoryProvider).getClosedOrdersInRange(
-            tenantId,
-            start: _rangeStart,
-            end: _rangeEnd,
-          );
-      if (!mounted) return;
-      setState(() {
-        _orders = orders;
-        _loading = false;
-      });
-    } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _error = e.toString();
-        _loading = false;
-      });
+    final range = _range;
+    if (!force && tenantId == _subscribedTenant && range == _subscribedRange) {
+      return;
     }
+
+    if (tenantId != _subscribedTenant) {
+      _cache.clear();
+      _current = null;
+      _previous = null;
+    }
+    _subscribedTenant = tenantId;
+    _subscribedRange = range;
+    _error = null;
+    _previousFailed = false;
+
+    final prevRange = range.previous;
+    final cachedCurrent = _cache[range];
+    if (cachedCurrent != null) _current = _Snapshot(range, cachedCurrent);
+    final cachedPrevious = _cache[prevRange];
+    if (cachedPrevious != null) {
+      _previous = _Snapshot(prevRange, cachedPrevious);
+    }
+
+    _cancelSubscriptions();
+    final gen = ++_generation;
+    final repo = ref.read(orderRepositoryProvider);
+
+    _currentSub = repo
+        .streamSalesReport(tenantId, start: range.start, end: range.end)
+        .listen(
+          (report) {
+            if (!mounted || gen != _generation) return;
+            setState(() {
+              _remember(range, report);
+              _current = _Snapshot(range, report);
+              _error = null;
+            });
+          },
+          onError: (Object e) {
+            if (!mounted || gen != _generation) return;
+            setState(() => _error = e);
+          },
+        );
+
+    _previousSub = repo
+        .streamSalesReport(tenantId, start: prevRange.start, end: prevRange.end)
+        .listen(
+          (report) {
+            if (!mounted || gen != _generation) return;
+            setState(() {
+              _remember(prevRange, report);
+              _previous = _Snapshot(prevRange, report);
+              _previousFailed = false;
+            });
+          },
+          // Karşılaştırma isteğe bağlı: hatası ana raporu engellemez.
+          onError: (Object _) {
+            if (!mounted || gen != _generation) return;
+            setState(() => _previousFailed = true);
+          },
+        );
+
+    if (!initial && mounted) setState(() {});
   }
 
-  void _shiftPeriod(int direction) {
-    setState(() {
-      switch (_period) {
-        case _ReportPeriod.daily:
-          _anchorDate = _anchorDate.add(Duration(days: direction));
-          break;
-        case _ReportPeriod.weekly:
-          _anchorDate = _anchorDate.add(Duration(days: 7 * direction));
-          break;
-        case _ReportPeriod.monthly:
-          _anchorDate = DateTime(_anchorDate.year, _anchorDate.month + direction, _anchorDate.day);
-          break;
-      }
-    });
-    _load();
+  void _setPeriod(ReportPeriod p) {
+    if (p == _period) return;
+    _period = p;
+    _subscribe();
+  }
+
+  void _shift(int direction) {
+    _anchor = _range.shift(direction).start;
+    _subscribe();
+  }
+
+  void _goToday() {
+    _anchor = DateTime.now();
+    _subscribe();
   }
 
   Future<void> _pickDate() async {
-    final picked = await showDatePicker(
-      context: context,
-      initialDate: _anchorDate,
-      firstDate: DateTime(2020),
-      lastDate: DateTime.now().add(const Duration(days: 365)),
+    final now = DateTime.now();
+    final picked = await showTrDatePicker(
+      context,
+      initial: _anchor.isAfter(now) ? now : _anchor,
+      period: _period,
+      first: DateTime(2020),
+      last: now,
     );
-    if (picked == null) return;
-    setState(() => _anchorDate = picked);
-    _load();
+    if (picked == null || !mounted) return;
+    _anchor = picked;
+    _subscribe();
   }
 
-  String _periodLabel() {
-    switch (_period) {
-      case _ReportPeriod.daily:
-        return 'Gunluk';
-      case _ReportPeriod.weekly:
-        return 'Haftalik';
-      case _ReportPeriod.monthly:
-        return 'Aylik';
+  void _scrollToIssues() {
+    final ctx = _issuesKey.currentContext;
+    if (ctx == null) return;
+    Scrollable.ensureVisible(
+      ctx,
+      duration: const Duration(milliseconds: 350),
+      curve: Curves.easeOutCubic,
+      alignment: 0.05,
+    );
+  }
+
+  // ── Türetilmiş veriler ───────────────────────────────────────────────
+
+  /// Önceki dönemin karşılaştırılabilir raporu. Dönem sürüyorsa önceki
+  /// dönemin AYNI ANINA kadar olan kısmı (ör. bugün 15:00 ↔ dün 15:00).
+  /// Yeni bir hesap değil: aynı SalesReport.build, daha kısa aralıkla.
+  SalesReport? _comparableFor(_Snapshot cur, DateTime now) {
+    final prev = _previous;
+    if (prev == null || prev.range != cur.range.previous) return null;
+    if (!cur.range.isInProgress(now)) return prev.report;
+
+    final elapsed = now.difference(cur.range.start);
+    var cutoff = prev.range.start.add(elapsed);
+    if (cutoff.isAfter(prev.range.end)) cutoff = prev.range.end;
+    cutoff = DateTime(
+      cutoff.year,
+      cutoff.month,
+      cutoff.day,
+      cutoff.hour,
+      cutoff.minute,
+    );
+    if (identical(_cmpSource, prev.report) && _cmpCutoff == cutoff) {
+      return _cmpResult;
     }
+    final result = SalesReport.build(
+      orders: [for (final s in prev.report.settlements) s.order],
+      start: prev.range.start,
+      end: cutoff,
+    );
+    _cmpSource = prev.report;
+    _cmpCutoff = cutoff;
+    _cmpResult = result;
+    return result;
   }
 
-  String _dateRangeLabel() {
-    String f(DateTime d) => '${d.day.toString().padLeft(2, '0')}.${d.month.toString().padLeft(2, '0')}.${d.year}';
-    final start = _rangeStart;
-    final end = _rangeEnd.subtract(const Duration(days: 1));
-    if (_period == _ReportPeriod.daily) return f(start);
-    return '${f(start)} - ${f(end)}';
+  Map<String, String>? _productCategoryMap(
+    List<ProductModel>? products,
+    List<CategoryModel>? categories,
+  ) {
+    if (products == null || categories == null) return null;
+    if (identical(products, _mapProducts) &&
+        identical(categories, _mapCategories) &&
+        _productCategory != null) {
+      return _productCategory;
+    }
+    final catName = {for (final c in categories) c.id: c.name};
+    final map = <String, String>{};
+    for (final p in products) {
+      final name = catName[p.categoryId];
+      if (name != null) map[p.id] = name;
+    }
+    _mapProducts = products;
+    _mapCategories = categories;
+    _productCategory = map;
+    return map;
   }
+
+  Map<String, String>? _tableNameMap(List<TableModel>? tables) {
+    if (tables == null) return null;
+    if (identical(tables, _mapTables) && _tableNames != null) {
+      return _tableNames;
+    }
+    _mapTables = tables;
+    _tableNames = {for (final t in tables) t.id: t.name};
+    return _tableNames;
+  }
+
+  List<ProductSale>? _categoriesFor(SalesReport report, ReportNames names) {
+    final map = names.productCategory;
+    if (map == null) return null;
+    if (identical(report, _catSource) && identical(map, _catMap)) {
+      return _catResult;
+    }
+    final result = report.categoryBreakdown(names.categoryOf);
+    _catSource = report;
+    _catMap = map;
+    _catResult = result;
+    return result;
+  }
+
+  // ── Arayüz ───────────────────────────────────────────────────────────
 
   @override
   Widget build(BuildContext context) {
-    final total = _orders.fold<double>(0, (s, o) => s + o.total);
-    final cash = _orders
-        .where((o) => o.paymentType == PaymentType.cash)
-        .fold<double>(0, (s, o) => s + o.total);
-    final card = _orders
-        .where((o) => o.paymentType == PaymentType.card)
-        .fold<double>(0, (s, o) => s + o.total);
-
-    final productMap = <String, _ProductSummary>{};
-    var totalItems = 0;
-    for (final o in _orders) {
-      for (final item in o.items) {
-        totalItems += item.quantity;
-        final prev = productMap[item.productName];
-        if (prev == null) {
-          productMap[item.productName] = _ProductSummary(count: item.quantity, amount: item.subtotal);
-        } else {
-          productMap[item.productName] = _ProductSummary(
-            count: prev.count + item.quantity,
-            amount: prev.amount + item.subtotal,
-          );
-        }
-      }
-    }
-
-    final topProducts = productMap.entries.toList()
-      ..sort((a, b) => b.value.amount.compareTo(a.value.amount));
-
-    final revenueBars = _buildRevenueBars();
-    final paymentBars = [
-      _BarDatum(label: 'Nakit', value: cash),
-      _BarDatum(label: 'Kart', value: card),
-    ];
-
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('Raporlar'),
-        leading: IconButton(
-          icon: const Icon(Icons.arrow_back),
-          onPressed: () => context.go(AppRouter.home),
-        ),
+    final tenantId = ref.watch(tenantIdProvider);
+    // Yalnızca seçili şubenin listeleri (şube değişiminden hemen sonra
+    // önceki şubenin masa / ürün adları kullanılmasın).
+    final names = ReportNames(
+      tableNames: _tableNameMap(
+        tenantScoped(ref.watch(tablesStreamProvider), tenantId),
       ),
-      body: _loading
-          ? const Center(child: CircularProgressIndicator())
-          : _error != null
-              ? Center(
-                  child: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      Text(_error!, style: TextStyle(color: Theme.of(context).colorScheme.error)),
-                      const SizedBox(height: 16),
-                      ElevatedButton(onPressed: _load, child: const Text('Tekrar Dene')),
-                    ],
-                  ),
-                )
-              : RefreshIndicator(
-                  onRefresh: _load,
-                  child: LayoutBuilder(
-                    builder: (context, constraints) {
-                      final screenClass = screenClassForWidth(constraints.maxWidth);
-                      final isPhone = screenClass.isPhone;
-                      final isWide = screenClass.isTabletLandscape;
-
-                      return ListView(
-                        physics: const AlwaysScrollableScrollPhysics(),
-                        padding: const EdgeInsets.all(AppConstants.screenPadding),
-                        children: [
-                          _PeriodToolbar(
-                            period: _period,
-                            onPeriodChanged: (p) {
-                              setState(() => _period = p);
-                              _load();
-                            },
-                            onPrev: () => _shiftPeriod(-1),
-                            onNext: () => _shiftPeriod(1),
-                            onPickDate: _pickDate,
-                            periodLabel: _periodLabel(),
-                            rangeLabel: _dateRangeLabel(),
-                          ),
-                          const SizedBox(height: 16),
-                          if (isPhone)
-                            SizedBox(
-                              height: 96,
-                              child: ListView(
-                                scrollDirection: Axis.horizontal,
-                                children: [
-                                  _KpiCard(
-                                    title: 'Toplam Ciro',
-                                    value: '₺${total.toStringAsFixed(0)}',
-                                    icon: Icons.payments,
-                                    width: 230,
-                                  ),
-                                  _KpiCard(
-                                    title: 'Adisyon',
-                                    value: '${_orders.length}',
-                                    icon: Icons.receipt_long,
-                                    width: 180,
-                                  ),
-                                  _KpiCard(
-                                    title: 'Satilan Urun',
-                                    value: '$totalItems',
-                                    icon: Icons.shopping_bag_outlined,
-                                    width: 190,
-                                  ),
-                                ],
-                              ),
-                            )
-                          else
-                            Wrap(
-                              spacing: 12,
-                              runSpacing: 12,
-                              children: [
-                                _KpiCard(title: 'Toplam Ciro', value: '₺${total.toStringAsFixed(0)}', icon: Icons.payments),
-                                _KpiCard(title: 'Adisyon', value: '${_orders.length}', icon: Icons.receipt_long),
-                                _KpiCard(title: 'Satilan Urun', value: '$totalItems', icon: Icons.shopping_bag_outlined),
-                              ],
-                            ),
-                          const SizedBox(height: 16),
-                          if (isWide)
-                            Row(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Expanded(
-                                  flex: 6,
-                                  child: _ChartCard(
-                                    title: 'Ciro Grafigi',
-                                    subtitle: _dateRangeLabel(),
-                                    child: _BarsChart(data: revenueBars),
-                                  ),
-                                ),
-                                const SizedBox(width: 12),
-                                Expanded(
-                                  flex: 4,
-                                  child: _ChartCard(
-                                    title: 'Odeme Dagilimi',
-                                    subtitle: 'Nakit / Kart',
-                                    child: _BarsChart(data: paymentBars, compact: true),
-                                  ),
-                                ),
-                              ],
-                            )
-                          else if (isPhone) ...[
-                            SegmentedButton<_PhoneChartMode>(
-                              segments: const [
-                                ButtonSegment(value: _PhoneChartMode.revenue, label: Text('Ciro')),
-                                ButtonSegment(value: _PhoneChartMode.payment, label: Text('Odeme')),
-                              ],
-                              selected: {_phoneChartMode},
-                              onSelectionChanged: (set) => setState(() => _phoneChartMode = set.first),
-                              showSelectedIcon: false,
-                            ),
-                            const SizedBox(height: 10),
-                            _ChartCard(
-                              title: _phoneChartMode == _PhoneChartMode.revenue ? 'Ciro Grafigi' : 'Odeme Dagilimi',
-                              subtitle: _phoneChartMode == _PhoneChartMode.revenue ? _dateRangeLabel() : 'Nakit / Kart',
-                              child: _BarsChart(
-                                data: _phoneChartMode == _PhoneChartMode.revenue ? revenueBars : paymentBars,
-                                compact: true,
-                              ),
-                            ),
-                          ] else ...[
-                            _ChartCard(
-                              title: 'Ciro Grafigi',
-                              subtitle: _dateRangeLabel(),
-                              child: _BarsChart(data: revenueBars),
-                            ),
-                            const SizedBox(height: 12),
-                            _ChartCard(
-                              title: 'Odeme Dagilimi',
-                              subtitle: 'Nakit / Kart',
-                              child: _BarsChart(data: paymentBars, compact: true),
-                            ),
-                          ],
-                          const SizedBox(height: 16),
-                          _TopProductsCard(products: topProducts),
-                        ],
-                      );
-                    },
-                  ),
-                ),
-    );
-  }
-
-  List<_BarDatum> _buildRevenueBars() {
-    switch (_period) {
-      case _ReportPeriod.daily:
-        const labels = ['00-04', '04-08', '08-12', '12-16', '16-20', '20-24'];
-        final values = List<double>.filled(labels.length, 0);
-        for (final order in _orders) {
-          final t = order.closedAt;
-          if (t == null) continue;
-          final idx = (t.hour / 4).floor().clamp(0, labels.length - 1);
-          values[idx] += order.total;
-        }
-        return List.generate(labels.length, (i) => _BarDatum(label: labels[i], value: values[i]));
-      case _ReportPeriod.weekly:
-        const labels = ['Pzt', 'Sali', 'Cars', 'Pers', 'Cuma', 'Cts', 'Pzr'];
-        final values = List<double>.filled(labels.length, 0);
-        for (final order in _orders) {
-          final t = order.closedAt;
-          if (t == null) continue;
-          final idx = (t.weekday - 1).clamp(0, labels.length - 1);
-          values[idx] += order.total;
-        }
-        return List.generate(labels.length, (i) => _BarDatum(label: labels[i], value: values[i]));
-      case _ReportPeriod.monthly:
-        final days = _rangeEnd.difference(_rangeStart).inDays;
-        final weekCount = (days / 7).ceil();
-        final values = List<double>.filled(weekCount, 0);
-        for (final order in _orders) {
-          final t = order.closedAt;
-          if (t == null) continue;
-          final dayInMonth = t.day - 1;
-          final idx = (dayInMonth / 7).floor().clamp(0, weekCount - 1);
-          values[idx] += order.total;
-        }
-        return List.generate(
-          weekCount,
-          (i) => _BarDatum(label: 'Hafta ${i + 1}', value: values[i]),
-        );
-    }
-  }
-}
-
-class _PeriodToolbar extends StatelessWidget {
-  const _PeriodToolbar({
-    required this.period,
-    required this.onPeriodChanged,
-    required this.onPrev,
-    required this.onNext,
-    required this.onPickDate,
-    required this.periodLabel,
-    required this.rangeLabel,
-  });
-
-  final _ReportPeriod period;
-  final ValueChanged<_ReportPeriod> onPeriodChanged;
-  final VoidCallback onPrev;
-  final VoidCallback onNext;
-  final VoidCallback onPickDate;
-  final String periodLabel;
-  final String rangeLabel;
-
-  @override
-  Widget build(BuildContext context) {
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(12),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            SegmentedButton<_ReportPeriod>(
-              segments: const [
-                ButtonSegment(value: _ReportPeriod.daily, label: Text('Gunluk')),
-                ButtonSegment(value: _ReportPeriod.weekly, label: Text('Haftalik')),
-                ButtonSegment(value: _ReportPeriod.monthly, label: Text('Aylik')),
-              ],
-              selected: {period},
-              onSelectionChanged: (set) => onPeriodChanged(set.first),
-              showSelectedIcon: false,
-            ),
-            const SizedBox(height: 10),
-            Row(
-              children: [
-                IconButton(onPressed: onPrev, icon: const Icon(Icons.chevron_left)),
-                Expanded(
-                  child: InkWell(
-                    onTap: onPickDate,
-                    borderRadius: BorderRadius.circular(12),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 8),
-                      child: Column(
-                        children: [
-                          Text(periodLabel, style: Theme.of(context).textTheme.bodyLarge),
-                          const SizedBox(height: 2),
-                          Text(
-                            rangeLabel,
-                            style: Theme.of(context).textTheme.titleMedium,
-                            textAlign: TextAlign.center,
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-                IconButton(onPressed: onNext, icon: const Icon(Icons.chevron_right)),
-              ],
-            ),
-          ],
-        ),
+      productCategory: _productCategoryMap(
+        tenantScoped(ref.watch(productsStreamProvider), tenantId),
+        tenantScoped(ref.watch(categoriesStreamProvider), tenantId),
       ),
     );
-  }
-}
 
-class _KpiCard extends StatelessWidget {
-  const _KpiCard({
-    required this.title,
-    required this.value,
-    required this.icon,
-    this.width,
-  });
+    final now = DateTime.now();
+    final range = _range;
+    final cur = _current;
+    final stale = cur == null || cur.range != range;
+    final zSnapshot =
+        (!stale && cur.range.period == ReportPeriod.daily) ? cur : null;
+    final phoneScreen = screenClassOf(context).isPhone;
 
-  final String title;
-  final String value;
-  final IconData icon;
-  final double? width;
-
-  @override
-  Widget build(BuildContext context) {
-    final width = MediaQuery.of(context).size.width;
-    final cardWidth = this.width ?? (width >= 1100 ? (width - (AppConstants.screenPadding * 2) - 24) / 3 : 240.0);
-
-    return SizedBox(
-      width: cardWidth,
-      child: Card(
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
-          child: Row(
-            children: [
-              Container(
-                width: 44,
-                height: 44,
-                decoration: BoxDecoration(
-                  color: Theme.of(context).colorScheme.primaryContainer,
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: Icon(icon, color: Theme.of(context).colorScheme.primary),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(title, style: Theme.of(context).textTheme.bodyMedium),
-                    const SizedBox(height: 2),
-                    Text(value, style: Theme.of(context).textTheme.titleLarge?.copyWith(fontSize: 26)),
-                  ],
+    return AppShell(
+      section: AppSection.reports,
+      title: 'Raporlar',
+      actions: [
+        if (range.period == ReportPeriod.daily)
+          phoneScreen
+              ? IconButton(
+                tooltip: 'Z Raporu',
+                onPressed: zSnapshot == null ? null : () => _openZ(zSnapshot),
+                icon: const Icon(Icons.receipt_long),
+              )
+              : Padding(
+                padding: const EdgeInsets.only(left: 8),
+                child: FilledButton.tonalIcon(
+                  onPressed: zSnapshot == null ? null : () => _openZ(zSnapshot),
+                  icon: const Icon(Icons.receipt_long),
+                  label: const Text('Z Raporu'),
                 ),
               ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _ChartCard extends StatelessWidget {
-  const _ChartCard({
-    required this.title,
-    required this.subtitle,
-    required this.child,
-  });
-
-  final String title;
-  final String subtitle;
-  final Widget child;
-
-  @override
-  Widget build(BuildContext context) {
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(14),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Text(title, style: Theme.of(context).textTheme.titleLarge),
-            const SizedBox(height: 2),
-            Text(subtitle, style: Theme.of(context).textTheme.bodyMedium),
-            const SizedBox(height: 14),
-            SizedBox(height: 240, child: child),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _BarsChart extends StatelessWidget {
-  const _BarsChart({required this.data, this.compact = false});
-
-  final List<_BarDatum> data;
-  final bool compact;
-
-  @override
-  Widget build(BuildContext context) {
-    final maxValue = data.fold<double>(0, (max, e) => math.max(max, e.value));
-    final normalizedMax = maxValue <= 0 ? 1 : maxValue;
-
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.end,
-      children: [
-        for (final item in data)
-          Expanded(
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 4),
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.end,
+      ],
+      child:
+          tenantId == null
+              ? const SizedBox.shrink()
+              : Column(
                 children: [
-                  Text(
-                    item.value > 0 ? '₺${item.value.toStringAsFixed(0)}' : '-',
-                    style: Theme.of(context).textTheme.bodySmall,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
+                  SizedBox(
+                    height: 3,
+                    child:
+                        stale && _error == null
+                            ? const LinearProgressIndicator(minHeight: 3)
+                            : null,
                   ),
-                  const SizedBox(height: 4),
-                  Container(
-                    height: compact ? 140 : 160,
-                    alignment: Alignment.bottomCenter,
-                    child: Container(
-                      height: ((item.value / normalizedMax) * (compact ? 140 : 160)).clamp(6, 200),
-                      decoration: BoxDecoration(
-                        color: Theme.of(context).colorScheme.primary.withValues(alpha: 0.85),
-                        borderRadius: BorderRadius.circular(8),
-                      ),
+                  Expanded(
+                    child: LayoutBuilder(
+                      builder:
+                          (context, c) => _buildBody(
+                            context,
+                            c,
+                            now: now,
+                            range: range,
+                            stale: stale,
+                            names: names,
+                          ),
                     ),
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    item.label,
-                    style: Theme.of(context).textTheme.bodyMedium,
-                    textAlign: TextAlign.center,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
                   ),
                 ],
               ),
+    );
+  }
+
+  Future<void> _openZ(_Snapshot snapshot) {
+    return showZReportDialog(
+      context,
+      report: snapshot.report,
+      day: snapshot.range.start,
+    );
+  }
+
+  Widget _buildBody(
+    BuildContext context,
+    BoxConstraints c, {
+    required DateTime now,
+    required ReportRange range,
+    required bool stale,
+    required ReportNames names,
+  }) {
+    final phone = c.maxWidth < AppConstants.phoneBreakpoint;
+    final pad = phone ? 16.0 : AppConstants.screenPadding;
+    final contentWidth = math.min(c.maxWidth - pad * 2, 1280.0);
+    final wide = contentWidth >= 900;
+    const gap = SizedBox(height: AppConstants.sectionGap);
+
+    final children = <Widget>[
+      PeriodToolbar(
+        range: range,
+        now: now,
+        compact: contentWidth < 780,
+        onPeriodChanged: _setPeriod,
+        onShift: _shift,
+        onPickDate: _pickDate,
+        onToday: _goToday,
+      ),
+      gap,
+      if (_error != null) ...[
+        _ErrorBanner(
+          message:
+              isPermissionDenied(_error!)
+                  ? 'Bu şubenin üyesi değilsiniz ya da şube silinmiş.'
+                  : userMessage(_error!),
+          onRetry: () => _subscribe(force: true),
+          // Şube yetkisi yok: kayıtlı seçimi sil, işletme seçimine dön
+          // (aksi halde her açılışta aynı yetkisiz şube geri yüklenir).
+          onChangeTenant:
+              isPermissionDenied(_error!)
+                  ? () async {
+                    await TenantSelectionStore.clear();
+                    if (context.mounted) context.go(AppRouter.tenantSelect);
+                  }
+                  : null,
+        ),
+        gap,
+      ],
+    ];
+
+    final cur = _current;
+    if (cur == null) {
+      if (_error == null) children.add(const _FirstLoad());
+    } else {
+      children.add(
+        AnimatedOpacity(
+          opacity: stale ? 0.45 : 1,
+          duration: const Duration(milliseconds: 180),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: _sections(
+              cur,
+              now: now,
+              showLive: range.isInProgress(now),
+              wide: wide,
+              names: names,
             ),
           ),
+        ),
+      );
+    }
+
+    return SingleChildScrollView(
+      padding: EdgeInsets.fromLTRB(pad, pad, pad, pad + 24),
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 1280),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: children,
+          ),
+        ),
+      ),
+    );
+  }
+
+  List<Widget> _sections(
+    _Snapshot cur, {
+    required DateTime now,
+    required bool showLive,
+    required bool wide,
+    required ReportNames names,
+  }) {
+    final report = cur.report;
+    final r = cur.range;
+    const gap = SizedBox(height: AppConstants.sectionGap);
+    const hGap = SizedBox(width: AppConstants.sectionGap);
+
+    final comparable = _comparableFor(cur, now);
+    final previousFull =
+        (_previous != null && _previous!.range == r.previous)
+            ? _previous!.report
+            : null;
+    final comparing = comparable == null && !_previousFailed;
+
+    final hero = RevenueHero(
+      report: report,
+      rangeTitle: r.title,
+      comparable: comparable,
+      comparing: comparing,
+      comparisonLabel: r.comparisonLabel(partial: r.isInProgress(now)),
+      compact: !wide,
+    );
+    final kpis = KpiGrid(report: report, comparable: comparable);
+
+    // Mutabakat kartı: kayıt düzeltmesi VEYA (kayıtları tutarlı) fiyat
+    // değişikliği notu varsa. Dağılım kartındaki "eşitlendi" uyarısı yalnızca
+    // kayıt düzeltmesi içindir (fiyat değişikliği nakit/kartı değiştirmez).
+    final issues =
+        report.hasIssues || report.hasPriceChangedOnly
+            ? KeyedSubtree(
+              key: _issuesKey,
+              child: ReconciliationCard(
+                report: report,
+                multiDay: r.period != ReportPeriod.daily,
+                tableName:
+                    (id, isPackage) =>
+                        names.tableName(id, isPackage: isPackage),
+              ),
+            )
+            : null;
+
+    final out = <Widget>[];
+
+    // 2. Kahraman + KPI (+ Şu an)
+    if (wide && showLive) {
+      out.add(
+        IntrinsicHeight(
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Expanded(flex: 3, child: hero),
+              hGap,
+              const Expanded(flex: 2, child: LiveNowCard()),
+            ],
+          ),
+        ),
+      );
+    } else {
+      out.add(hero);
+    }
+    out
+      ..add(gap)
+      ..add(kpis);
+    if (showLive && !wide) {
+      out
+        ..add(gap)
+        ..add(const LiveNowCard());
+    }
+
+    if (report.orderCount == 0) {
+      out
+        ..add(gap)
+        ..add(
+          DecoratedBox(
+            decoration: BoxDecoration(
+              color: AppColors.surface,
+              borderRadius: BorderRadius.circular(18),
+              border: Border.all(color: AppColors.outlineSoft),
+            ),
+            child: ReportEmpty(
+              message:
+                  showLive
+                      ? 'Bu dönemde henüz kapanan adisyon yok.'
+                      : 'Bu dönemde kapanan adisyon yok.',
+              icon: Icons.receipt_long_outlined,
+            ),
+          ),
+        );
+      return out;
+    }
+
+    final distribution = DistributionCard(
+      report: report,
+      onShowIssues: report.hasIssues ? _scrollToIssues : null,
+    );
+    final trend = TrendCard(
+      report: report,
+      range: r,
+      previous: previousFull,
+      compact: !wide,
+      inProgress: r.isInProgress(now),
+    );
+    final heat =
+        r.period == ReportPeriod.daily
+            ? null
+            : HeatmapCard(report: report, range: r);
+    final products = ProductsCard(report: report);
+    final categories = CategoryCard(
+      report: report,
+      categories: _categoriesFor(report, names),
+    );
+    final tables = TablesCard(report: report, names: names);
+
+    Widget stack(List<Widget> cards) => Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        for (var i = 0; i < cards.length; i++) ...[if (i > 0) gap, cards[i]],
       ],
     );
+
+    if (wide) {
+      // İki bağımsız sütun (masonry): kartlar satır satır eşlenmez, her sütun
+      // kendi içinde alt alta dizilir → farklı yükseklikteki kartlar arasında
+      // büyük boşluk kalmaz. Dağılım, tipik veriyle (10 ürün, 8+ masa,
+      // 3–5 kategori) iki sütunu yaklaşık eşit boyda tutacak şekilde seçildi:
+      //  - Günlük:          sol trend + ürünler | sağ dağılım + kategori + masa
+      //  - Haftalık/aylık:  sol trend + yoğun saatler + masa
+      //                     | sağ dağılım + ürünler + kategori
+      final List<Widget> left;
+      final List<Widget> right;
+      if (heat != null) {
+        left = [trend, heat, tables];
+        right = [distribution, products, categories];
+      } else {
+        left = [trend, products];
+        right = [distribution, categories, tables];
+      }
+      out
+        ..add(gap)
+        ..add(
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(flex: 3, child: stack(left)),
+              hGap,
+              Expanded(flex: 2, child: stack(right)),
+            ],
+          ),
+        );
+    } else {
+      // Telefon sırası: dağılım, trend, yoğun saatler, ürünler, kategori, masa.
+      out
+        ..add(gap)
+        ..add(distribution)
+        ..add(gap)
+        ..add(trend);
+      if (heat != null) {
+        out
+          ..add(gap)
+          ..add(heat);
+      }
+      out
+        ..add(gap)
+        ..add(products)
+        ..add(gap)
+        ..add(categories)
+        ..add(gap)
+        ..add(tables);
+    }
+
+    if (issues != null) {
+      out
+        ..add(gap)
+        ..add(issues);
+    }
+    return out;
   }
 }
 
-class _TopProductsCard extends StatelessWidget {
-  const _TopProductsCard({required this.products});
-
-  final List<MapEntry<String, _ProductSummary>> products;
+class _FirstLoad extends StatelessWidget {
+  const _FirstLoad();
 
   @override
   Widget build(BuildContext context) {
-    final top = products.take(10).toList();
-
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(14),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Text('En Cok Satan Urunler', style: Theme.of(context).textTheme.titleLarge),
-            const SizedBox(height: 8),
-            if (top.isEmpty)
-              const Padding(
-                padding: EdgeInsets.all(12),
-                child: Text('Bu donemde satis yok.'),
-              )
-            else
-              ListView.separated(
-                shrinkWrap: true,
-                physics: const NeverScrollableScrollPhysics(),
-                itemCount: top.length,
-                separatorBuilder: (_, __) => const Divider(height: 1),
-                itemBuilder: (_, i) {
-                  final e = top[i];
-                  return ListTile(
-                    contentPadding: EdgeInsets.zero,
-                    leading: CircleAvatar(
-                      radius: 14,
-                      backgroundColor: Theme.of(context).colorScheme.primaryContainer,
-                      child: Text('${i + 1}', style: Theme.of(context).textTheme.bodySmall),
-                    ),
-                    title: Text(e.key),
-                    subtitle: Text('${e.value.count} adet'),
-                    trailing: Text(
-                      '₺${e.value.amount.toStringAsFixed(0)}',
-                      style: Theme.of(context).textTheme.titleMedium,
-                    ),
-                  );
-                },
-              ),
-          ],
-        ),
+    return const Padding(
+      padding: EdgeInsets.symmetric(vertical: 48),
+      child: Column(
+        children: [
+          SizedBox(
+            width: 28,
+            height: 28,
+            child: CircularProgressIndicator(strokeWidth: 3),
+          ),
+          SizedBox(height: 12),
+          Text(
+            'Rapor yükleniyor…',
+            style: TextStyle(
+              fontSize: 15,
+              fontWeight: FontWeight.w600,
+              color: AppColors.textSecondary,
+            ),
+          ),
+        ],
       ),
     );
   }
 }
 
-class _ProductSummary {
-  _ProductSummary({required this.count, required this.amount});
-  final int count;
-  final double amount;
-}
+class _ErrorBanner extends StatelessWidget {
+  const _ErrorBanner({
+    required this.message,
+    required this.onRetry,
+    this.onChangeTenant,
+  });
 
-class _BarDatum {
-  const _BarDatum({required this.label, required this.value});
-  final String label;
-  final double value;
+  final String message;
+  final VoidCallback onRetry;
+
+  /// Şube yetkisi yoksa "İşletme seç" eylemi (null → gösterilmez).
+  final VoidCallback? onChangeTenant;
+
+  /// Bu genişliğin altında (ya da iki eylem varken) butonlar mesajın altına
+  /// iner; aksi halde dar telefonlarda mesaj birkaç piksellik sütuna sıkışır
+  /// veya satır taşar.
+  static const double _inlineMinWidth = 520;
+
+  @override
+  Widget build(BuildContext context) {
+    final buttonStyle = TextButton.styleFrom(
+      foregroundColor: AppColors.onErrorContainer,
+    );
+    final actions = <Widget>[
+      if (onChangeTenant != null)
+        TextButton(
+          onPressed: onChangeTenant,
+          style: buttonStyle,
+          child: const Text('İşletme seç'),
+        ),
+      TextButton(
+        onPressed: onRetry,
+        style: buttonStyle,
+        child: const Text('Tekrar dene'),
+      ),
+    ];
+    final messageRow = Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Icon(Icons.error_outline, color: AppColors.onErrorContainer),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Padding(
+            padding: const EdgeInsets.only(top: 2),
+            child: Text(
+              'Rapor yüklenemedi. $message',
+              style: const TextStyle(
+                fontSize: 14,
+                fontWeight: FontWeight.w600,
+                color: AppColors.onErrorContainer,
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+
+    return Container(
+      padding: const EdgeInsets.fromLTRB(14, 10, 8, 10),
+      decoration: BoxDecoration(
+        color: AppColors.errorContainer,
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: LayoutBuilder(
+        builder: (context, c) {
+          final stacked = actions.length > 1 || c.maxWidth < _inlineMinWidth;
+          if (!stacked) {
+            return Row(children: [Expanded(child: messageRow), ...actions]);
+          }
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Padding(
+                padding: const EdgeInsets.only(right: 6),
+                child: messageRow,
+              ),
+              const SizedBox(height: 4),
+              Wrap(
+                alignment: WrapAlignment.end,
+                spacing: 8,
+                runSpacing: 4,
+                children: actions,
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
 }
